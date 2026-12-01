@@ -170,3 +170,4 @@ See `PARITY.md`. The main ones: one persistent SSH session per tab instead of
 per-operation connections, no native save dialog on double-click (files transfer
 to the opposite pane), binary/SVG previews are limited, and toolbar reordering
 uses Up/Down buttons rather than drag.
+# sftpr
