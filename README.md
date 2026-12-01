@@ -2,6 +2,18 @@
 
 A Rust rewrite of the `sftpplus` PySide6 SFTP client, built with egui.
 
+## What's new in 0.3.0
+
+- **Transfer conflicts.** Choose Skip, Replace, or Keep both for a file or for
+  the remaining conflicts in its batch.
+- **Transfer resume.** Uploads and downloads can resume from confirmed
+  checkpoints after reconnecting or restoring the queue.
+- **File browsing.** Press Ctrl+F to filter filenames in the active pane and
+  Esc to clear it. Use **Compare folders** to compare the two open folders
+  by name, size, and modification time and queue selected files.
+- **OpenSSH.** Import selected host aliases and connect using a local SSH
+  agent or through a single jump host.
+
 ## Features
 
 - Multi-tabbed SFTP browser with local/remote dual panes and a collapsible local pane
@@ -36,9 +48,9 @@ Qt or Python dependency.
 
 ## Windows build
 
-A cross-compiled release is at `dist/sftpr-windows-x86_64.exe` (SHA-256 in
-`dist/sftpr-windows-x86_64.exe.sha256`). It is a GUI-subsystem executable; the
-config lives in `%APPDATA%/sftpr`, and the local terminal uses ConPTY.
+Download the `sftpr-windows-x86_64` artifact from a successful GitHub Actions
+run or build the executable locally. Configuration lives in
+`%APPDATA%/sftpr`, and the local terminal uses ConPTY.
 
 Cross-compile from Linux with the MSVC target:
 
@@ -49,8 +61,8 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 # target/x86_64-pc-windows-msvc/release/sftpr.exe
 ```
 
-CI also builds the same executable on a native `windows-latest` runner and
-uploads it as an artifact.
+Local packages can be assembled under `dist/` with
+`README-windows.txt` and SHA-256 checksums.
 
 ## Configuration
 
@@ -99,6 +111,8 @@ against `known_hosts`.
 - When a transfer finds an existing destination, choose **Skip**, **Replace**,
   or **Keep both**. You can apply that choice to the remaining conflicts in the
   same batch. Other queued files can continue while you decide.
+  The global **Overwrite existing files** setting bypasses conflict prompts
+  for regular files. **Compare folders** always prompts before replacement.
   Files are written to a temporary sibling and published after the transfer
   completes. Remote replacement requires a server that can rename over an
   existing file. A new local download requires hard-link support to publish
@@ -107,10 +121,9 @@ against `known_hosts`.
   checkpoint and validates the partial file's length. The transfer starts
   over if those checks fail. Checkpoints are saved after each 4 MiB of
   confirmed data and at the end of the file.
-  **Overwrite existing files** bypasses the conflict dialog for regular files.
 - Deletes always ask for confirmation. The editor refuses to save files that
   were truncated by the 2 MiB load limit or detected as binary.
-- The persisted queue contains paths only, no credentials.
+- The persisted queue stores paths and transfer metadata. Saved credentials live in the site configuration.
 
 ## How it is put together
 
@@ -121,6 +134,7 @@ against `known_hosts`.
 | `src/remote.rs` | Tokio/russh/russh-sftp backend, transfers, host-key checks |
 | `src/terminal.rs` | SSH shell and local PTY terminals, ANSI stripping, query replies |
 | `src/config.rs` | site/preference persistence, Fernet, Python import |
+| `src/openssh.rs` | OpenSSH alias import and jump-host resolution |
 | `src/events.rs` | background-to-UI event type |
 | `src/session.rs` | transfer queue and session persistence |
 | `src/history.rs` | transfer history and export |
@@ -133,14 +147,15 @@ transfers share it, with a bounded concurrency setting.
 ## Tests
 
 ```bash
-cargo test                                   # 44 tests, all self-contained
+cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
 Integration tests start an in-process SSH/SFTP server (`src/test_support.rs`)
 with its own temporary host key and known_hosts entry, so they need no
-external `sshd`, no `~/.ssh` changes, and no network access. Tests that mutate
+external `sshd` or changes to your `~/.ssh`. The servers listen on loopback.
+Tests that mutate
 `HOME`/`XDG_CONFIG_HOME` are serialized. Coverage:
 
 - SFTP round trip: connect, host-key handling, mkdir, upload, list, download,
@@ -148,17 +163,21 @@ external `sshd`, no `~/.ssh` changes, and no network access. Tests that mutate
 - SSH terminal and local PTY terminal round trips
 - Python `connections.json`/Fernet import (sites, passwords, types, bookmarks)
 - transfer history JSON/CSV/TXT export
-- transfer queue and session persistence
+- transfer queue and session persistence, checkpoint resume after reconnect
+  and restart, and safe restart after source changes
+- OpenSSH alias import, local agent authentication, and SFTP and terminal
+  sessions through a jump host with separate host-key verification
 - path helpers, sorting, recursive upload discovery, ANSI stripping
 
-29 headless UI tests use `egui_kittest` + AccessKit and drive the real `App`
+Headless UI tests use `egui_kittest` + AccessKit and drive the real `App`
 without a window. They cover the site form, settings and toolbar customization,
 F1 help, keyboard shortcuts, local/remote pane rendering and sorting, preview
 and View/Edit, history dialog and export, context menus (delete, copy path,
 hidden items), tab context menu, terminal rendering and key routing,
 drag-and-drop, auth-failure password re-entry and save, a full UI connect
 against the in-process SSH/SFTP server, and drag-and-drop upload of files and
-nested directory trees (including empty folders).
+nested directory trees (including empty folders). They also cover batch
+conflict choices, the filename filter, folder comparison and OpenSSH import.
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy with `-D warnings`, the full
 test suite, and a release build on Ubuntu, plus `cargo check --release` on
@@ -170,4 +189,3 @@ See `PARITY.md`. The main ones: one persistent SSH session per tab instead of
 per-operation connections, no native save dialog on double-click (files transfer
 to the opposite pane), binary/SVG previews are limited, and toolbar reordering
 uses Up/Down buttons rather than drag.
-# sftpr

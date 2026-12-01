@@ -1,6 +1,6 @@
 # Parity with `sftpplus`
 
-Feature-by-feature status against the Python client in `/mnt/nvme2/build/sftpplus`.
+Feature-by-feature status against the Python `sftpplus` client.
 
 ## Implemented
 
@@ -61,6 +61,9 @@ Feature-by-feature status against the Python client in `/mnt/nvme2/build/sftpplu
 
 | Area | sftpr |
 |---|---|
+| Transfer conflicts | Skip, Replace, or Keep both for individual files or the remaining conflicts in a batch. |
+| File browsing | Filter filenames per pane and compare the two open folders by size and modification time. |
+| OpenSSH integration | Import static host aliases and use a local agent and single jump host for SFTP and SSH terminals. |
 | Failed/cancelled transfers | Cancellation and permanent errors clean up staged files when the destination is reachable. Connection failures retain checkpoints for retry. |
 | Download paths | Remote-provided entry names must be a single normal path component; `..`, separators and absolute names are skipped |
 | Symlink cycles | Local and remote directory walks use canonical-path visited sets plus a depth cap |
@@ -73,9 +76,8 @@ Feature-by-feature status against the Python client in `/mnt/nvme2/build/sftpplu
 
 ## Verification performed
 
-- `cargo test`: 67 self-contained tests, all run by default (no `--ignored`),
-  covering the backend, in-process server integration, and headless egui UI.
-  The suite is also run repeatedly with `--test-threads=16` to catch flakes.
+- `cargo test --all-targets` covers the backend, in-process SSH and agent
+  integration, and headless egui UI.
 - Integration tests start an in-process SSH/SFTP server with temporary keys and
   known_hosts, so no external sshd or `~/.ssh` mutation is needed:
   - `sftp_roundtrip`: connect, host-key handling, upload, list, download,
@@ -103,7 +105,9 @@ Feature-by-feature status against the Python client in `/mnt/nvme2/build/sftpplu
   distinctions between finished transfers and open sessions, multi-selection
   context-menu transfers, selection preservation across refreshes, unsaved
   editor close confirmation, image preview through the worker path, and exit
-  persistence of in-flight jobs. Regression tests have caught real bugs:
+  persistence of in-flight jobs. Coverage also includes batch conflicts,
+  filename filters, folder comparison, checkpoint restore and OpenSSH import.
+  Regression tests have caught real bugs:
   discarded rename-dialog input, uploads that did not create remote folders,
   authentication failures that gave no retry prompt, right-click missing the
   filename text, partial files left after failed transfers, and refresh

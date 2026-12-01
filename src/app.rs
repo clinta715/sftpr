@@ -4943,7 +4943,7 @@ impl App {
                                 ui.label("Queued transfers will be saved and restored next launch.");
                             }
                             if active > 0 {
-                                ui.label("Active transfers will be saved and restarted next launch.");
+                                ui.label("Active transfers will be saved and resumed from valid checkpoints next launch.");
                             }
                         }
                         if sessions > 0 {
@@ -4972,6 +4972,7 @@ impl App {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.heading("sftpr");
+                        ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
                         ui.label("A Rust SFTP client in the spirit of the sftpplus Python client.");
                         ui.label("SSH/SFTP: russh + russh-sftp. GUI: egui.");
                         ui.label(

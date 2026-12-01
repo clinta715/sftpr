@@ -1,5 +1,5 @@
 sftpr for Windows (x86_64)
-Version: 0.2.0
+Version: 0.3.0
 
 Run sftpr-windows-x86_64.exe. No installer or extra DLLs are required.
 
