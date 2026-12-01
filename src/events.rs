@@ -1,0 +1,108 @@
+//! Events sent from background workers to the UI.
+
+use crate::remote::{Job, Remote};
+use crate::terminal::TermInput;
+use eframe::egui::ColorImage;
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Side {
+    #[default]
+    Local,
+    Remote,
+}
+
+pub enum Event {
+    Toast(String),
+    Connected {
+        conn: u64,
+        remote: Arc<Remote>,
+        home: String,
+    },
+    ConnectFailed {
+        conn: u64,
+        err: String,
+    },
+    AuthRequired {
+        conn: u64,
+        host: String,
+        user: String,
+    },
+    HostKeyPrompt {
+        conn: u64,
+        host: String,
+        port: u16,
+        fingerprint: String,
+        changed: bool,
+        reply: oneshot::Sender<bool>,
+    },
+    Listed {
+        conn: u64,
+        path: String,
+        result: Result<Vec<crate::remote::Entry>, String>,
+    },
+    TreeListed {
+        conn: u64,
+        path: String,
+        result: Result<Vec<String>, String>,
+    },
+    OpDone {
+        conn: u64,
+        verb: String,
+        result: Result<(), String>,
+    },
+    RemoteText {
+        conn: u64,
+        path: String,
+        text: String,
+        truncated: bool,
+        result: Result<(), String>,
+    },
+    RemoteBlob {
+        conn: u64,
+        path: String,
+        data: Vec<u8>,
+        result: Result<(), String>,
+    },
+    /// Decoded preview image from a background thread.
+    PreviewImage {
+        conn: u64,
+        path: String,
+        result: Result<ColorImage, String>,
+    },
+    Enqueue(Vec<Job>),
+    TransferSize {
+        id: u64,
+        size: u64,
+    },
+    Progress {
+        id: u64,
+        done: u64,
+        speed: f64,
+    },
+    TransferConflict {
+        id: u64,
+        conflict: crate::remote::TransferConflict,
+    },
+    Finished {
+        id: u64,
+        result: Result<(), String>,
+    },
+    TerminalOpened {
+        term: u64,
+        input: TermInput,
+    },
+    TerminalOutput {
+        term: u64,
+        data: Vec<u8>,
+    },
+    TerminalClosed {
+        term: u64,
+        reason: String,
+    },
+    TerminalError {
+        term: u64,
+        err: String,
+    },
+}

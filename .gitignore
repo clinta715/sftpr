@@ -1,0 +1,6 @@
+/target
+*.tmp
+
+/dist/*.exe
+/dist/*.zip
+/dist/*.sha256
