@@ -71,7 +71,10 @@ pub enum Event {
         path: String,
         result: Result<ColorImage, String>,
     },
-    Enqueue(Vec<Job>),
+    Enqueue {
+        jobs: Vec<Job>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    },
     TransferSize {
         id: u64,
         size: u64,
@@ -87,7 +90,7 @@ pub enum Event {
     },
     Finished {
         id: u64,
-        result: Result<(), String>,
+        result: Result<(), crate::remote::TransferFailure>,
     },
     TerminalOpened {
         term: u64,

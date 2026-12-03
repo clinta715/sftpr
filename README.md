@@ -130,8 +130,13 @@ against `known_hosts`.
 | File | Purpose |
 |------|---------|
 | `src/main.rs` | eframe entry point |
-| `src/app.rs` | egui UI: sites, connection tabs, panes, dialogs, transfers |
-| `src/remote.rs` | Tokio/russh/russh-sftp backend, transfers, host-key checks |
+| `src/app.rs` | application state, tabs, and event dispatch |
+| `src/app/panes.rs` | file browser controls and navigation |
+| `src/app/dialogs.rs` | dialog dispatch and settings |
+| `src/app/ui_tests.rs` | headless UI tests |
+| `src/app/transfers.rs` | transfer queue, scheduling, and controls |
+| `src/remote.rs` | SSH/SFTP connections, host-key checks, and file operations |
+| `src/remote/transfer.rs` | transfer execution, checkpoints, and destination publication |
 | `src/terminal.rs` | SSH shell and local PTY terminals, ANSI stripping, query replies |
 | `src/config.rs` | site/preference persistence, Fernet, Python import |
 | `src/openssh.rs` | OpenSSH alias import and jump-host resolution |
