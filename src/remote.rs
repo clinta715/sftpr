@@ -52,6 +52,9 @@ const MAX_TRANSFER_DEPTH: usize = 256;
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
+    /// A regular file, as opposed to a symlink or another kind of node. Listings set it, and
+    /// every row is drawn as a folder or a file until one tells the two apart.
+    #[allow(dead_code)]
     pub is_file: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -75,6 +78,8 @@ pub struct Job {
     pub host: String,
     pub user: String,
     pub batch_id: u64,
+    /// What a batch was queued as. The queue panel lists single files and never the batch.
+    #[allow(dead_code)]
     pub batch_label: String,
     pub resume_id: Option<[u8; 16]>,
     pub remote: Arc<Remote>,
@@ -580,6 +585,9 @@ pub fn sort_entries(entries: &mut [Entry]) {
     });
 }
 
+/// List the sub-folders of a remote folder one level down, for a directory tree.
+/// The Rune window has no tree, so nothing starts this yet.
+#[allow(dead_code)]
 pub fn spawn_tree_list(
     rt: &RtHandle,
     tx: Sender<Event>,
@@ -635,6 +643,7 @@ pub fn spawn_preview_text(
                     path,
                     text: String::new(),
                     truncated: false,
+                    binary: false,
                     result: Err(format!("{e}")),
                 });
                 return;
@@ -661,6 +670,7 @@ pub fn spawn_preview_text(
                         path,
                         text: String::new(),
                         truncated: false,
+                        binary: false,
                         result: Err(format!("{e}")),
                     });
                     return;
@@ -670,6 +680,7 @@ pub fn spawn_preview_text(
         let _ = tx.send(Event::RemoteText {
             conn,
             path,
+            binary: data.contains(&0) || std::str::from_utf8(&data).is_err(),
             text: String::from_utf8_lossy(&data).into_owned(),
             truncated,
             result: Ok(()),
@@ -677,6 +688,9 @@ pub fn spawn_preview_text(
     });
 }
 
+/// Read a whole remote file (up to `max_bytes`) for an image preview.
+/// The Rune window previews text only, so nothing starts this yet.
+#[allow(dead_code)]
 pub fn spawn_preview_blob(
     rt: &RtHandle,
     tx: Sender<Event>,
@@ -719,7 +733,7 @@ pub fn spawn_op(rt: &RtHandle, tx: Sender<Event>, conn: u64, remote: Arc<Remote>
             Op::Delete(_) => "Delete",
             Op::Write(_, _) => "Save",
         };
-        let result = run_op(&remote.sftp, op).await.map_err(|e| format!("{e:#}"));
+        let result = run_op(&remote, op).await.map_err(|e| format!("{e:#}"));
         let _ = tx.send(Event::OpDone {
             conn,
             verb: verb.into(),
@@ -728,7 +742,8 @@ pub fn spawn_op(rt: &RtHandle, tx: Sender<Event>, conn: u64, remote: Arc<Remote>
     });
 }
 
-async fn run_op(sftp: &SftpSession, op: Op) -> Result<()> {
+async fn run_op(remote: &Remote, op: Op) -> Result<()> {
+    let sftp = &remote.sftp;
     match op {
         Op::Mkdir(path) => sftp
             .create_dir(&path)
@@ -744,16 +759,61 @@ async fn run_op(sftp: &SftpSession, op: Op) -> Result<()> {
             }
             Ok(())
         }
-        Op::Write(path, data) => {
-            let mut file = sftp
-                .create(&path)
-                .await
-                .map_err(|e| anyhow!("opening {path}: {e}"))?;
-            file.write_all(&data).await?;
-            file.shutdown().await?;
-            Ok(())
-        }
+        Op::Write(path, data) => save_remote_file(remote, &path, &data).await,
     }
+}
+
+async fn save_remote_file(remote: &Remote, path: &str, data: &[u8]) -> Result<()> {
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    let sftp = &remote.sftp;
+    let original = sftp.symlink_metadata(path).await?;
+    let expected = transfer::remote_details(original.clone());
+    if !expected.regular {
+        bail!("Remote editing requires a regular file.");
+    }
+    let token = new_resume_id().context("allocating a temporary name")?;
+    let staged = remote_join(
+        &remote_parent(path),
+        &format!(".sftpr-edit-{:032x}.tmp", u128::from_le_bytes(token)),
+    );
+    let mut file = sftp
+        .open_with_flags_and_attributes(
+            &staged,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            FileAttributes {
+                permissions: Some(0o600),
+                ..FileAttributes::empty()
+            },
+        )
+        .await
+        .context("creating temporary edit file")?;
+    let result = async {
+        file.write_all(data).await?;
+        let staged_meta = file.metadata().await?;
+        if original.uid.is_some() && original.uid != staged_meta.uid
+            || original.gid.is_some() && original.gid != staged_meta.gid
+        {
+            bail!("The edit would change file ownership.");
+        }
+        if let Some(mode) = original.permissions.map(|mode| mode & 0o777) {
+            if staged_meta.permissions.map(|mode| mode & 0o777) != Some(mode) {
+                file.set_metadata(FileAttributes {
+                    permissions: Some(mode),
+                    ..FileAttributes::empty()
+                })
+                .await
+                .context("preserving file permissions")?;
+            }
+        }
+        file.shutdown().await?;
+        transfer::replace_remote(remote, path, &staged, expected, &AtomicBool::new(false)).await
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = sftp.remove_file(&staged).await;
+    }
+    result
 }
 
 fn remove_remote<'a>(
@@ -1374,7 +1434,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let server = crate::test_support::start().await;
-            let (tx, _rx) = std::sync::mpsc::channel();
+            let (tx, rx) = std::sync::mpsc::channel();
             let (remote, home) = connect(&tx, 1, &server.site, Arc::new(AtomicBool::new(false)))
                 .await
                 .expect("connect");
@@ -1441,15 +1501,66 @@ mod tests {
                 .is_err());
 
             run_op(
-                &remote.sftp,
+                &remote,
                 Op::Rename(remote_file, remote_join(&dir, "renamed.bin")),
             )
             .await
             .expect("rename");
-            run_op(&remote.sftp, Op::Delete(vec![dir.clone()]))
+            run_op(&remote, Op::Delete(vec![dir.clone()]))
                 .await
                 .expect("delete");
             assert!(remote.sftp.metadata(&dir).await.is_err());
+            let old_bytes = b"legacy \xe9 text";
+            let editable = server.root.join("editable.txt");
+            std::fs::write(&editable, old_bytes).unwrap();
+            spawn_preview_text(
+                &RtHandle::current(),
+                tx.clone(),
+                1,
+                remote.clone(),
+                "/editable.txt".into(),
+                1024,
+            );
+            let event = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(event @ Event::RemoteText { .. }) = rx.try_recv() {
+                        break event;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                event,
+                Event::RemoteText {
+                    binary: true,
+                    truncated: false,
+                    result: Ok(()),
+                    ..
+                }
+            ));
+
+            run_op(
+                &remote,
+                Op::Write("/editable.txt".into(), b"new contents".to_vec()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&editable).unwrap(), b"new contents");
+
+            let failing_dir = server.root.join("failwrite");
+            std::fs::create_dir(&failing_dir).unwrap();
+            let failing_file = failing_dir.join("original.txt");
+            std::fs::write(&failing_file, b"keep original").unwrap();
+            assert!(run_op(
+                &remote,
+                Op::Write("/failwrite/original.txt".into(), b"replacement".to_vec())
+            )
+            .await
+            .is_err());
+            assert_eq!(std::fs::read(&failing_file).unwrap(), b"keep original");
+            assert_eq!(std::fs::read_dir(failing_dir).unwrap().count(), 1);
             let _ = std::fs::remove_file(&local_src);
             let _ = std::fs::remove_file(&local_dst);
         });

@@ -4,7 +4,9 @@
 use crate::fernet::Fernet;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs};
 
 #[derive(Clone, Default)]
@@ -48,10 +50,6 @@ impl Site {
         } else {
             &self.name
         }
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        self.connection_type.eq_ignore_ascii_case("SSH Terminal")
     }
 }
 
@@ -97,6 +95,8 @@ pub struct Prefs {
     pub overwrite: bool,
     #[serde(default)]
     pub clear_completed: bool,
+    #[serde(default = "default_true")]
+    pub clear_completed_downloads: bool,
     #[serde(default = "default_true")]
     pub confirm_exit: bool,
     #[serde(default = "default_true")]
@@ -147,6 +147,7 @@ impl Default for Prefs {
             local_pane_visible: true,
             overwrite: false,
             clear_completed: false,
+            clear_completed_downloads: true,
             confirm_exit: true,
             focus_transfers: true,
             follow_symlinks: false,
@@ -161,20 +162,6 @@ impl Default for Prefs {
             hidden_menu: Vec::new(),
             sort_column: 0,
             sort_ascending: true,
-        }
-    }
-}
-
-impl Prefs {
-    pub fn menu_visible(&self, id: &str) -> bool {
-        !self.hidden_menu.iter().any(|h| h == id)
-    }
-
-    pub fn toolbar(&self) -> Vec<ToolbarItem> {
-        if self.toolbar.is_empty() {
-            default_toolbar()
-        } else {
-            self.toolbar.clone()
         }
     }
 }
@@ -307,7 +294,12 @@ fn load_key() -> Result<String> {
     read_key(&key_path())
 }
 
-pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn write_private_with<F>(path: &Path, data: &[u8], replace: F) -> Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -317,37 +309,41 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid path {}", path.display()))?;
-    let tmp = dir.join(format!(".{name}.tmp"));
-    let write = || -> Result<()> {
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.tmp.{pid}.{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(data)?;
-            file.sync_all()?;
+            opts.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            fs::write(&tmp, data)?;
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
-        if fs::rename(&tmp, path).is_err() {
-            // Windows cannot replace an existing file.
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path)?;
-        }
-        Ok(())
     };
-    let result = write();
+    let result = (|| -> Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        replace(&tmp, path)?;
+        Ok(())
+    })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    // std::fs::rename uses rename(2) on Unix and MoveFileExW(MOVEFILE_REPLACE_EXISTING)
+    // (with a FileRenameInfoEx POSIX-replace fallback) on Windows, so replacement leaves
+    // the original file intact if renaming fails.
+    write_private_with(path, data, |tmp, dst| fs::rename(tmp, dst))
 }
 
 fn decrypt(key: &str, token: &str) -> Option<String> {
@@ -361,10 +357,6 @@ pub fn encrypt(key: &str, plain: &str) -> String {
     Fernet::new(key)
         .map(|f| f.encrypt(plain.as_bytes()))
         .unwrap_or_default()
-}
-
-pub fn exists() -> bool {
-    config_path().exists()
 }
 
 /// Load the Rust client's config, importing the Python client's sites on first run.
@@ -510,10 +502,7 @@ pub fn save(sites: &[Site], prefs: &Prefs) -> Result<()> {
         prefs: prefs.clone(),
     };
     let path = config_path();
-    fs::create_dir_all(config_dir())?;
-    let tmp = path.with_extension("json.tmp");
-    write_private(&tmp, serde_json::to_string_pretty(&stored)?.as_bytes())?;
-    fs::rename(&tmp, &path)?;
+    write_private(&path, serde_json::to_string_pretty(&stored)?.as_bytes())?;
     Ok(())
 }
 
@@ -720,6 +709,64 @@ mod tests {
         // No temp file is left behind.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_private_preserves_existing_file_when_replace_fails() {
+        let _guard = crate::test_support::lock();
+        let dir = std::env::temp_dir().join(format!("sftpr-wp-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("secret.json");
+        write_private(&path, b"original").unwrap();
+
+        let err = write_private_with(&path, b"replacement", |_, _| {
+            Err(std::io::Error::other("injected rename failure"))
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_replaces_existing_config_without_leaving_temp_files() {
+        let _guard = crate::test_support::lock();
+        let _env = crate::test_support::TempEnv::new();
+        let first = vec![Site {
+            name: "first".into(),
+            host: "one.example".into(),
+            port: 22,
+            user: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        }];
+        let second = vec![Site {
+            name: "second".into(),
+            host: "two.example".into(),
+            port: 2222,
+            user: "bob".into(),
+            password: "updated".into(),
+            ..Default::default()
+        }];
+        save(&first, &Prefs::default()).unwrap();
+        save(&second, &Prefs::default()).unwrap();
+
+        let (loaded, _, warnings) = load();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "second");
+        assert_eq!(loaded[0].host, "two.example");
+        assert_eq!(loaded[0].port, 2222);
+        assert_eq!(loaded[0].password, "updated");
+
+        let names: Vec<String> = fs::read_dir(config_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.contains(".tmp")),
+            "unexpected temp files in config dir: {names:?}"
+        );
     }
 
     #[test]

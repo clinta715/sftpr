@@ -1,6 +1,6 @@
 //! Checkpointed transfer execution and destination publication.
 
-use super::{remote_join, remote_parent, Direction, Job};
+use super::{remote_join, remote_parent, Direction, Job, Remote};
 use crate::config::{config_dir, write_private};
 use crate::events::Event;
 use anyhow::{anyhow, bail, Context, Result};
@@ -23,6 +23,8 @@ pub struct FileDetails {
 
 #[derive(Debug)]
 pub struct TransferConflict {
+    /// The file being transferred. The conflict sheet describes only the destination.
+    #[allow(dead_code)]
     pub source: FileDetails,
     pub destination: FileDetails,
 }
@@ -43,7 +45,7 @@ fn local_details(meta: std::fs::Metadata) -> FileDetails {
     }
 }
 
-fn remote_details(meta: Metadata) -> FileDetails {
+pub(super) fn remote_details(meta: Metadata) -> FileDetails {
     FileDetails {
         size: meta.len(),
         modified: meta.modified().ok(),
@@ -337,7 +339,14 @@ pub(super) async fn run_transfer(
                     tokio::fs::rename(&staged.local_path, &job.local_path).await?
                 }
                 Direction::Upload => {
-                    replace_remote(job, &staged.remote_path, expected, cancel).await?
+                    replace_remote(
+                        &job.remote,
+                        &job.remote_path,
+                        &staged.remote_path,
+                        expected,
+                        cancel,
+                    )
+                    .await?
                 }
             }
         } else {
@@ -477,36 +486,50 @@ impl TransferCopy<'_> {
                 bail!("Source shrank during transfer. Retry to start again.");
             }
             destination.write_all(&buf[..n]).await?;
+            if n != 0 && done == self.checkpoint.source.size {
+                let _ = self.tx.send(Event::Progress {
+                    id: self.id,
+                    done,
+                    speed: 0.0,
+                });
+            }
             if n == 0 || done - self.checkpoint.offset >= INTERVAL {
                 destination.flush().await?;
                 self.checkpoint.offset = done;
                 save_checkpoint(self.path, &self.checkpoint).await?;
             }
-            report(self.tx, self.id, done, &mut last_done, &mut last);
             if n == 0 {
                 return Ok(());
+            }
+            if done < self.checkpoint.source.size {
+                report(self.tx, self.id, done, &mut last_done, &mut last);
             }
         }
     }
 }
 
-async fn replace_remote(
-    job: &Job,
+pub(super) async fn replace_remote(
+    remote: &Remote,
+    path: &str,
     staged_path: &str,
     expected: FileDetails,
     cancel: &AtomicBool,
 ) -> Result<()> {
     use russh_sftp::client::error::Error;
-    let failure = match job.remote.sftp.rename(staged_path, &job.remote_path).await {
+    if remote_details(remote.sftp.symlink_metadata(path).await?) != expected {
+        bail!("Destination changed before replacement.");
+    }
+    check_cancelled(cancel)?;
+    let failure = match remote.sftp.rename(staged_path, path).await {
         Ok(()) => return Ok(()),
         Err(err @ Error::Status(_)) => err,
         Err(err) => return Err(err).context("renaming the staged upload"),
     };
-    let channel = job.remote.session.channel_open_session().await?;
+    let channel = remote.session.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
     let raw = RawSftpSession::new(channel.into_stream());
     let version = raw.init().await?;
-    if destination_details(job).await? != expected {
+    if remote_details(remote.sftp.symlink_metadata(path).await?) != expected {
         bail!("Destination changed since the conflict was shown. Retry to review it again.");
     }
     let extension = "posix-rename@openssh.com";
@@ -518,7 +541,7 @@ async fn replace_remote(
         return Err(failure).context("server does not support renaming over the existing file");
     }
     let mut payload = Vec::new();
-    for path in [staged_path, &job.remote_path] {
+    for path in [staged_path, path] {
         payload.extend_from_slice(&u32::try_from(path.len())?.to_be_bytes());
         payload.extend_from_slice(path.as_bytes());
     }

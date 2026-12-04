@@ -2,16 +2,8 @@
 
 use crate::remote::{Job, Remote};
 use crate::terminal::TermInput;
-use eframe::egui::ColorImage;
 use std::sync::Arc;
 use tokio::sync::oneshot;
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub enum Side {
-    #[default]
-    Local,
-    Remote,
-}
 
 pub enum Event {
     Toast(String),
@@ -32,6 +24,8 @@ pub enum Event {
     HostKeyPrompt {
         conn: u64,
         host: String,
+        /// The port the key was presented on; the prompt does not show it yet.
+        #[allow(dead_code)]
         port: u16,
         fingerprint: String,
         changed: bool,
@@ -42,6 +36,8 @@ pub enum Event {
         path: String,
         result: Result<Vec<crate::remote::Entry>, String>,
     },
+    /// The sub-folders of a remote folder, for a directory tree the window does not have.
+    #[allow(dead_code)]
     TreeListed {
         conn: u64,
         path: String,
@@ -56,20 +52,17 @@ pub enum Event {
         conn: u64,
         path: String,
         text: String,
+        binary: bool,
         truncated: bool,
         result: Result<(), String>,
     },
+    /// A remote file's raw bytes, for an image preview the window does not have.
+    #[allow(dead_code)]
     RemoteBlob {
         conn: u64,
         path: String,
         data: Vec<u8>,
         result: Result<(), String>,
-    },
-    /// Decoded preview image from a background thread.
-    PreviewImage {
-        conn: u64,
-        path: String,
-        result: Result<ColorImage, String>,
     },
     Enqueue {
         jobs: Vec<Job>,

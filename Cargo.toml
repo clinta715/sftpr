@@ -11,12 +11,10 @@ anyhow = "1"
 base64 = "0.22"
 cbc = { version = "0.1", features = ["alloc"] }
 chrono = "0.4"
-eframe = "0.31"
-egui_extras = "0.31"
 getrandom = "0.2"
 hmac = "0.12"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 portable-pty = "0.9"
+rune = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "3.0"
 serde = { version = "1", features = ["derive"] }
@@ -24,12 +22,23 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros"] }
 
+# Rune draws on its own patched winit, wgpu-hal, naga, parley_engine and accesskit
+# (same rev as the `rune` dependency above); Cargo takes these only from a root manifest.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+
 [profile.release]
 opt-level = 2
 lto = "thin"
 
 [dev-dependencies]
 futures-util = "0.3"
-accesskit = "0.17"
-egui_kittest = "0.31.1"
 rand = "0.10"

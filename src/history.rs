@@ -38,6 +38,39 @@ pub fn load() -> Vec<HistoryEntry> {
         .unwrap_or_default()
 }
 
+/// One finished transfer as the history file records it, from the job it ran.
+pub fn entry(
+    job: &crate::remote::Job,
+    status: &str,
+    error: Option<String>,
+    duration: Option<f64>,
+) -> HistoryEntry {
+    use crate::remote::Direction;
+    let now = chrono::Local::now();
+    HistoryEntry {
+        timestamp: now.to_rfc3339(),
+        epoch: now.timestamp() as f64,
+        source_path: match job.direction {
+            Direction::Download => job.remote_path.clone(),
+            Direction::Upload => job.local_path.to_string_lossy().into_owned(),
+        },
+        destination_path: match job.direction {
+            Direction::Download => job.local_path.to_string_lossy().into_owned(),
+            Direction::Upload => job.remote_path.clone(),
+        },
+        direction: match job.direction {
+            Direction::Download => "download".into(),
+            Direction::Upload => "upload".into(),
+        },
+        hostname: job.host.clone(),
+        username: job.user.clone(),
+        file_size: job.size,
+        status: status.into(),
+        error_message: error,
+        duration,
+    }
+}
+
 #[cfg(test)]
 pub fn log(entry: HistoryEntry) {
     log_many(std::slice::from_ref(&entry));

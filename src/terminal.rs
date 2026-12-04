@@ -160,7 +160,17 @@ async fn ssh_terminal(tx: &Sender<Event>, term: u64, site: &Site) -> anyhow::Res
     Ok(())
 }
 
+/// A local shell in the home folder; only the PTY round-trip test starts one without a folder.
+#[cfg(test)]
 pub fn start_local(tx: Sender<Event>, term: u64) -> Result<LocalTerm, String> {
+    start_local_in(tx, term, None)
+}
+
+pub fn start_local_in(
+    tx: Sender<Event>,
+    term: u64,
+    cwd: Option<&std::path::Path>,
+) -> Result<LocalTerm, String> {
     let pty = native_pty_system()
         .openpty(PtySize {
             rows: 36,
@@ -177,7 +187,9 @@ pub fn start_local(tx: Sender<Event>, term: u64) -> Result<LocalTerm, String> {
     let mut cmd = CommandBuilder::new(shell);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.cwd(dir);
+    } else if let Some(home) = std::env::var_os("HOME") {
         cmd.cwd(home);
     }
     let child = pty
