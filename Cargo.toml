@@ -25,6 +25,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util",
 # Rune draws on its own patched winit, wgpu-hal, naga, parley_engine and accesskit
 # (same rev as the `rune` dependency above); Cargo takes these only from a root manifest.
 [patch.crates-io]
+# Match wgpu-hal's windows 0.62 bindings for DX12 (gpu-allocator 0.28.0 uses 0.58).
+gpu-allocator = { git = "https://github.com/Traverse-Research/gpu-allocator", rev = "fc22df05140b15ed6d764beabd12a1b807011bc5" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }

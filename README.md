@@ -51,9 +51,9 @@ cargo run --release
 Rune pins its own patched `winit`, `wgpu-hal`, `naga`, `parley_engine` and `accesskit`
 crates in `[patch.crates-io]`, so a plain `cargo build` resolves those too.
 
-On Linux nothing is linked against system libraries, so no `-dev` packages are needed
-to build. The window opens its platform libraries at run time: a Wayland or X11 client
-library, `xkbcommon`, and a Vulkan loader in front of a working GPU driver
+On Linux, building requires the xkbcommon development library (`libxkbcommon-dev`
+on Debian/Ubuntu). Running the window requires a Wayland or X11 client library,
+`xkbcommon`, and a Vulkan loader in front of a working GPU driver
 (`libwayland-client0 libxkbcommon0 libx11-6 libvulkan1` on Debian/Ubuntu). There is no
 Qt or Python dependency.
 

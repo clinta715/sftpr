@@ -20,12 +20,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install font libraries for the UI tests
-        # Nothing is linked against system libraries: Rune opens the window system
-        # at run time. The headless UI tests load fontconfig to lay out text.
+      - name: Install Linux build and UI test dependencies
+        # Rune links xkbcommon and loads fontconfig at runtime for text layout.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig1 fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libfontconfig1 fonts-dejavu-core
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
