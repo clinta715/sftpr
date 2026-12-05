@@ -5,7 +5,7 @@ use super::*;
 
 /// The modal, centred over a scrim: a host-key decision or a refused login.
 pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
-    let width = match s.sheet {
+    let width = match s.sheet.as_ref().filter(|_| !s.confirm_quit) {
         Some(Sheet::Editor) => 680.0,
         Some(Sheet::Compare { .. }) => 580.0,
         _ => 480.0,
@@ -19,6 +19,40 @@ pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
         .radius(12.0)
         .fill(theme.card)
         .border(1.0, theme.card_border);
+    if s.confirm_quit {
+        card = card.child(
+            rune::text("Quit sftpr?")
+                .font(type_::TITLE)
+                .color(theme.text),
+        );
+        if s.queue.iter().any(|row| !row.status.finished()) {
+            card = card.child(
+                rune::text(
+                    "Quitting stops active transfers. Saved jobs can resume after reconnecting.",
+                )
+                .color(theme.text_secondary),
+            );
+        }
+        if s.discovering_transfers() {
+            card = card.child(
+                rune::text("Files still being discovered will need to be queued again.")
+                    .color(theme.text_secondary),
+            );
+        }
+        return scrim(
+            card.child(
+                rune::row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(button("quit-stay", "Keep working", theme, |s| {
+                        s.confirm_quit = false
+                    }))
+                    .child(button_tx("quit-accept", "Quit", theme, |_, tx| tx.quit())),
+            ),
+        )
+        .on_press(|_: &mut State| {});
+    }
     match s.sheet.as_ref() {
         Some(Sheet::HostKey {
             host,
@@ -542,7 +576,9 @@ pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
                         .color(theme.text_secondary)
                         .truncate(),
                 );
-            if s.editor.loading {
+            if s.editor.saving {
+                card = card.child(rune::text("Saving…").color(theme.text_secondary));
+            } else if s.editor.loading {
                 card = card.child(rune::text("Loading…").color(theme.text_secondary));
             } else if s.editor.binary {
                 card = card.child(
@@ -556,7 +592,7 @@ pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
                     ))
                     .color(theme.text_secondary),
                 );
-            } else {
+            } else if s.editor.loaded {
                 card = card.child(
                     text_input(&s.editor.text, TextStyle::new(12.0, 400.0).mono())
                         .key("editor-text")
@@ -891,7 +927,6 @@ pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
             }));
         }
         Some(Sheet::Editor) => {
-            let can_save = !s.editor.loading && !s.editor.binary && !s.editor.truncated;
             if s.editor.confirm_discard {
                 buttons = buttons.child(button(
                     "sheet-discard",
@@ -900,10 +935,12 @@ pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
                     |s: &mut State| s.close_editor(true),
                 ));
             }
-            buttons = buttons.child(button("sheet-cancel", "Close", theme, |s: &mut State| {
-                s.close_editor(false)
-            }));
-            if can_save {
+            if !s.editor.saving {
+                buttons = buttons.child(button("sheet-cancel", "Close", theme, |s: &mut State| {
+                    s.close_editor(false)
+                }));
+            }
+            if s.editor.can_save() {
                 buttons = buttons.child(button("sheet-accept", "Save", theme, |s: &mut State| {
                     s.save_editor()
                 }));
@@ -954,7 +991,10 @@ pub(super) fn sheet_overlay(s: &State, theme: &tok::Theme) -> El {
                 }));
         }
     }
-    let card = card.child(buttons);
+    scrim(card.child(buttons))
+}
+
+fn scrim(card: El) -> El {
     rune::col()
         .key("scrim")
         .absolute(0.0, 0.0)

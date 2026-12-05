@@ -1,6 +1,6 @@
 [package]
 name = "sftpr"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Rust rewrite of the sftpplus SFTP client"
 license = "MIT"
@@ -36,6 +36,12 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "8a40d595
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "8a40d595204b5cdf53dff8306b263856ecee5237" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [profile.release]
 opt-level = 2

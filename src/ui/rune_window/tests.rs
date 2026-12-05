@@ -19,6 +19,7 @@ fn blank() -> State {
         active_tab: None,
         focus: Side::Remote,
         sheet: None,
+        confirm_quit: false,
         sheet_queue: VecDeque::new(),
         password: TextEdit::default(),
         input: TextEdit::default(),
@@ -279,6 +280,13 @@ fn the_scheduler_keeps_one_writer_per_file() {
         "the limit holds, and a file already open is skipped"
     );
     assert_eq!(ready(&rows, 3), vec![3, 4], "room for two more runs two");
+    let mut conflict = rows;
+    conflict[0].1 = Status::Conflict;
+    assert_eq!(
+        ready(&conflict, 1),
+        vec![3],
+        "a conflict reserves its destination but releases its slot"
+    );
     assert_eq!(
         ready(&rows, 1),
         Vec::<u64>::new(),
@@ -415,6 +423,7 @@ fn local_preview_clears_loading_and_ignores_stale_remote_text() {
 
     // A stale remote preview with the same path or another conn must not overwrite it.
     state.apply(Event::RemoteText {
+        editor_request: None,
         conn: 99,
         path: state.preview.path.clone(),
         text: "stale".into(),
@@ -438,8 +447,10 @@ fn remote_listing_respects_show_hidden_and_prunes_stale_marks() {
     state.set_single_tab(tab);
     state.show_hidden = false;
 
+    state.tab_by_conn_mut(1).unwrap().listing_request = Some((1, "/srv".into()));
     state.apply(Event::Listed {
         conn: 1,
+        request: 1,
         path: "/srv".into(),
         result: Ok(entries(&[(".env", false, 10), ("keep.txt", false, 20)])),
     });
@@ -897,6 +908,14 @@ fn editor_warns_on_unsaved_changes_and_saves_local_file() {
     assert!(state.sheet.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
 
+    // A file removed after listing must not be recreated by an empty editor.
+    std::fs::remove_file(&file).unwrap();
+    state.open_editor(Side::Local);
+    assert!(matches!(state.sheet, Some(Sheet::Editor)));
+    assert!(!state.editor.can_save());
+    state.save_editor();
+    assert!(!file.exists());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1027,8 +1046,10 @@ fn multiple_tabs_switch_update_in_background_and_close_with_ctrl_w() {
     state.active_tab = Some(1);
 
     // Background tab (conn 1) still receives Event::Listed while tab 1 (conn 2) is active.
+    state.tab_by_conn_mut(1).unwrap().listing_request = Some((1, "/a".into()));
     state.apply(Event::Listed {
         conn: 1,
+        request: 1,
         path: "/a".into(),
         result: Ok(entries(&[("bg.txt", false, 42)])),
     });
@@ -1252,6 +1273,7 @@ fn end_to_end_batch_conflict_and_conflict_cancel() {
     std::fs::write(server.root.join("a.txt"), b"new a").unwrap();
     std::fs::write(server.root.join("b.txt"), b"new b").unwrap();
     std::fs::write(server.root.join("c.txt"), b"new c").unwrap();
+    std::fs::write(server.root.join("d.txt"), b"new d").unwrap();
 
     let mut site = server.site.clone();
     site.local_dir = local_dir.display().to_string();
@@ -1286,7 +1308,7 @@ fn end_to_end_batch_conflict_and_conflict_cancel() {
     assert_eq!(std::fs::read(local_dir.join("b.txt")).unwrap(), b"new b");
 
     // Cancelling a transfer while in Status::Conflict marks it Skipped and closes its sheet.
-    state.download_names(&["c.txt".into()]);
+    state.download_names(&["c.txt".into(), "d.txt".into()]);
     assert!(
         pump_until(&mut state, |s| matches!(
             s.sheet,
@@ -1298,6 +1320,15 @@ fn end_to_end_batch_conflict_and_conflict_cancel() {
         Some(Sheet::Conflict { id }) => id,
         _ => unreachable!(),
     };
+    assert!(
+        pump_until(&mut state, |s| {
+            s.queue
+                .iter()
+                .any(|row| row.job.display_name() == "d.txt" && row.status == Status::Done)
+        }),
+        "an unrelated file completes while the conflict still awaits a decision"
+    );
+    assert!(matches!(state.sheet, Some(Sheet::Conflict { id }) if id == c_id));
     state.cancel(c_id);
     assert!(state.sheet.is_none(), "conflict sheet closed on cancel");
     let c_xfer = state.queue.iter().find(|t| t.id == c_id).unwrap();
@@ -1403,8 +1434,10 @@ fn failed_transfers_remove_partial_destinations() {
     // The test server fails every write to "failwrite" and every read of "failread".
     state.upload_names(&["ok.txt".into()]);
     state.navigate_remote("/failwrite".into());
+    assert!(pump_until(&mut state, |s| s.remote_folder_ready()));
     state.upload_names(&["failwrite.txt".into()]);
     state.navigate_remote("/".into());
+    assert!(pump_until(&mut state, |s| s.remote_folder_ready()));
     state.download_names(&["failread.bin".into()]);
 
     assert!(
@@ -1499,4 +1532,248 @@ fn restores_a_checkpointed_download_on_app_restart() {
     assert_eq!(std::fs::read(&destination).unwrap(), payload);
     assert_eq!(restarted.queue[0].job.resume_id, Some(token));
     assert!(!stage.exists(), "the staged partial file is gone");
+}
+
+#[test]
+fn remote_navigation_commits_only_the_latest_successful_listing() {
+    let _guard = crate::test_support::lock();
+    let _env = crate::test_support::TempEnv::new();
+    let mut state = blank();
+    demo(&mut state);
+    let tab = state.tab_mut().unwrap();
+    let original_dir = tab.remote_dir.clone();
+    let original_name = tab.remote_entries[0].name.clone();
+    let conn = tab.conn;
+    tab.busy = true;
+    tab.listing_request = Some((2, "/missing".into()));
+
+    state.apply(Event::Listed {
+        conn,
+        request: 1,
+        path: "/superseded".into(),
+        result: Ok(entries(&[("wrong.txt", false, 1)])),
+    });
+    assert!(state.tab().unwrap().busy);
+    assert_eq!(state.tab().unwrap().remote_dir, original_dir);
+    assert_eq!(state.tab().unwrap().remote_entries[0].name, original_name);
+
+    state.apply(Event::Listed {
+        conn,
+        request: 2,
+        path: "/missing".into(),
+        result: Err("not found".into()),
+    });
+    assert!(!state.tab().unwrap().busy);
+    assert_eq!(state.tab().unwrap().remote_dir, original_dir);
+    assert_eq!(state.tab().unwrap().remote_entries[0].name, original_name);
+
+    state.tab_mut().unwrap().listing_request = Some((3, "/next".into()));
+    state.apply(Event::Listed {
+        conn,
+        request: 3,
+        path: "/next".into(),
+        result: Ok(entries(&[("next.txt", false, 1)])),
+    });
+    let tab = state.tab().unwrap();
+    assert_eq!(tab.remote_dir, "/next");
+    assert_eq!(tab.remote_path_input.text, "/next");
+    assert_eq!(tab.remote_entries[0].name, "next.txt");
+}
+
+#[test]
+fn selection_survives_reordering_and_filtered_rows_cannot_be_renamed() {
+    let mut state = blank();
+    demo(&mut state);
+    let tab = state.tab_mut().unwrap();
+    tab.remote_entries = entries(&[("alpha.txt", false, 1), ("beta.txt", false, 2)]);
+    let conn = tab.conn;
+    let path = tab.remote_dir.clone();
+    state.select(Side::Remote, 0);
+    state.flip_sort();
+    assert_eq!(
+        state.selected_name(Side::Remote).as_deref(),
+        Some("alpha.txt")
+    );
+
+    state.tab_mut().unwrap().listing_request = Some((1, path.clone()));
+    state.apply(Event::Listed {
+        conn,
+        request: 1,
+        path,
+        result: Ok(entries(&[
+            ("alpha.txt", false, 1),
+            ("beta.txt", false, 2),
+            ("gamma.txt", false, 3),
+        ])),
+    });
+    assert_eq!(
+        state.selected_name(Side::Remote).as_deref(),
+        Some("alpha.txt")
+    );
+
+    state.tab_mut().unwrap().remote_filter.replace_text("beta");
+    assert_eq!(state.selected(Side::Remote), None);
+    state.prompt_rename(Side::Remote);
+    assert!(state.sheet.is_none());
+    state.step(Side::Remote, 1);
+    assert_eq!(
+        state.selected_name(Side::Remote).as_deref(),
+        Some("beta.txt")
+    );
+}
+
+#[test]
+fn local_rename_refuses_an_existing_destination() {
+    let _guard = crate::test_support::lock();
+    let _env = crate::test_support::TempEnv::new();
+    let dir = config::home_dir().join("rename");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("draft.txt"), "draft").unwrap();
+    std::fs::write(dir.join("final.txt"), "final").unwrap();
+    let mut state = blank();
+    state.set_single_tab(Tab::new(1, 0, Site::default(), dir.clone()));
+    state.refresh_local();
+    state.prompt_rename(Side::Local);
+    state.input.replace_text("final.txt");
+    state.submit_prompt();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("draft.txt")).unwrap(),
+        "draft"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("final.txt")).unwrap(),
+        "final"
+    );
+}
+
+#[test]
+fn remote_editor_retains_draft_after_save_failure_and_blocks_save_after_read_failure() {
+    let _guard = crate::test_support::lock();
+    let _env = crate::test_support::TempEnv::new();
+    let mut state = blank();
+    let server = state.rt.block_on(crate::test_support::start());
+    std::fs::create_dir(server.root.join("failwrite")).unwrap();
+    let original = server.root.join("failwrite/original.txt");
+    std::fs::write(&original, "original").unwrap();
+    let unreadable = server.root.join("failwrite/failread.txt");
+    std::fs::write(&unreadable, "keep").unwrap();
+    let mut site = server.site.clone();
+    site.remote_dir = "/failwrite".into();
+    state.sites.push(site);
+    state.connect(0);
+    assert!(pump_until(&mut state, |s| s.remote_folder_ready()));
+
+    state.select(Side::Remote, 0);
+    state.open_editor(Side::Remote);
+    assert!(pump_until(&mut state, |s| !s.editor.loading));
+    assert!(!state.editor.error.is_empty());
+    assert!(!state.editor.can_save());
+    state.save_editor();
+    assert_eq!(state.in_flight_ops, 0);
+    assert_eq!(std::fs::read_to_string(&unreadable).unwrap(), "keep");
+
+    state.close_editor(false);
+    state.select(Side::Remote, 1);
+    state.open_editor(Side::Remote);
+    assert!(pump_until(&mut state, |s| !s.editor.loading));
+    assert!(state.editor.can_save());
+    state.editor.text.replace_text("draft");
+    state.save_editor();
+    assert!(state.editor.saving);
+    state.close_editor(false);
+    assert!(matches!(state.sheet, Some(Sheet::Editor)));
+    assert!(pump_until(&mut state, |s| !s.editor.saving));
+    assert!(matches!(state.sheet, Some(Sheet::Editor)));
+    assert!(state.editor.is_dirty());
+    assert!(state.editor.can_save());
+    assert_eq!(state.editor.text.text, "draft");
+    assert!(state.editor.error.contains("Save failed"));
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), "original");
+}
+
+#[test]
+fn queued_jobs_reconnect_and_completed_rows_do_not_block_quit() {
+    let _guard = crate::test_support::lock();
+    let _env = crate::test_support::TempEnv::new();
+    let mut state = blank();
+    let server = state.rt.block_on(crate::test_support::start());
+    let local_dir = config::home_dir().join("downloads");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::write(server.root.join("file.txt"), "payload").unwrap();
+
+    let mut site = server.site.clone();
+    site.local_dir = local_dir.display().to_string();
+    state.sites.push(site);
+    state.connect(0);
+    assert!(pump_until(&mut state, |s| s.remote_folder_ready()));
+
+    state.toggle_pause();
+    state.download_names(&["file.txt".into()]);
+    assert!(pump_until(&mut state, |s| s.queue.len() == 1));
+    assert!(state.request_quit(), "a paused job is still unfinished");
+    state.confirm_quit = false;
+    let old_conn = state.queue[0].job.conn;
+    state.close_tab(0);
+    state.toggle_pause();
+    assert_eq!(state.queue[0].status, Status::Queued);
+
+    state.connect(0);
+    assert!(pump_until(&mut state, |s| s.queue[0].status == Status::Done));
+    assert_ne!(state.queue[0].job.conn, old_conn);
+    assert_eq!(
+        std::fs::read_to_string(local_dir.join("file.txt")).unwrap(),
+        "payload"
+    );
+    assert!(session::load_queue().is_empty());
+    assert!(
+        !state.request_quit(),
+        "completed rows and open tabs do not block quit"
+    );
+}
+
+#[test]
+fn cancel_all_stops_discovery_and_never_dispatches_queued_rows() {
+    let _guard = crate::test_support::lock();
+    let _env = crate::test_support::TempEnv::new();
+    let mut state = blank();
+    let server = state.rt.block_on(crate::test_support::start());
+    let local_dir = config::home_dir().join("downloads");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    std::fs::write(server.root.join("a.txt"), "a").unwrap();
+    std::fs::write(server.root.join("b.txt"), "b").unwrap();
+
+    let mut site = server.site.clone();
+    site.local_dir = local_dir.display().to_string();
+    state.sites.push(site);
+    state.connect(0);
+    assert!(pump_until(&mut state, |s| s.remote_folder_ready()));
+    let walk = Arc::new(AtomicBool::new(false));
+    state.walks.push(walk.clone());
+    assert!(
+        state.request_quit(),
+        "discovery counts even before it queues a file"
+    );
+    state.confirm_quit = false;
+
+    state.toggle_pause();
+    state.download_names(&["a.txt".into(), "b.txt".into()]);
+    assert!(pump_until(&mut state, |s| s.queue.len() == 2));
+    let late_job = state.queue[0].job.clone();
+    // Leave dispatch enabled to catch any accidental call to drive from Cancel all.
+    state.paused = false;
+    state.cancel_all();
+    state.apply(Event::Enqueue {
+        jobs: vec![late_job],
+        cancelled: walk.clone(),
+    });
+
+    assert!(walk.load(Ordering::Relaxed));
+    assert_eq!(state.queue.len(), 2);
+    assert!(state
+        .queue
+        .iter()
+        .all(|row| row.status == Status::Skipped && row.started.is_none()));
+    assert!(session::load_queue().is_empty());
+    assert!(!state.request_quit());
 }

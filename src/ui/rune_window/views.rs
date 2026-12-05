@@ -723,7 +723,8 @@ fn file_row(
 }
 
 pub(super) fn footer(s: &State, theme: &tok::Theme) -> El {
-    if s.queue.is_empty() && s.pending.is_empty() {
+    let discovering = s.discovering_transfers();
+    if s.queue.is_empty() && s.pending.is_empty() && !discovering {
         return rune::col().key("footer").w_full();
     }
     let active = s
@@ -737,6 +738,11 @@ pub(super) fn footer(s: &State, theme: &tok::Theme) -> El {
         .filter(|t| t.status == Status::Queued)
         .count();
     let waiting = s.pending.len();
+    let discovery = if discovering {
+        " · Finding files…"
+    } else {
+        ""
+    };
     let mut col = rune::col().key("footer").w_full().gap(4.0).child(
         rune::row()
             .key("queue-head")
@@ -745,7 +751,7 @@ pub(super) fn footer(s: &State, theme: &tok::Theme) -> El {
             .gap(10.0)
             .child(
                 rune::text(format!(
-                    "Transfers · {active} active, {queued} queued, {waiting} waiting for a site"
+                    "Transfers · {active} active, {queued} queued, {waiting} waiting for a site{discovery}"
                 ))
                 .color(theme.text_secondary),
             )

@@ -45,6 +45,25 @@ pub fn run() -> Result<(), String> {
         on_key: Some(keys),
         ..AppSpec::new("sftpr", (1280.0, 840.0), init, view)
     })
+    .on_close_request(|s, _| {
+        if s.request_quit() {
+            rune::CloseResponse::Defer
+        } else {
+            rune::CloseResponse::Close
+        }
+    })
+    .on_quit_request(|s, _| {
+        if s.request_quit() {
+            rune::QuitResponse::Defer
+        } else {
+            rune::QuitResponse::Quit
+        }
+    })
+    .on_close(|s, _| {
+        s.paused = true;
+        s.pump();
+        s.persist_queue();
+    })
     .try_run()
 }
 
@@ -406,6 +425,9 @@ struct EditorForm {
     original: String,
     text: TextEdit,
     loading: bool,
+    loaded: bool,
+    request: Option<u64>,
+    saving: bool,
     binary: bool,
     truncated: bool,
     confirm_discard: bool,
@@ -414,7 +436,11 @@ struct EditorForm {
 
 impl EditorForm {
     fn is_dirty(&self) -> bool {
-        !self.loading && !self.binary && !self.truncated && self.text.text != self.original
+        self.loaded && self.text.text != self.original
+    }
+
+    fn can_save(&self) -> bool {
+        self.loaded && !self.binary && !self.truncated && !self.saving
     }
 }
 
@@ -443,6 +469,7 @@ struct State {
     active_tab: Option<usize>,
     focus: Side,
     sheet: Option<Sheet>,
+    confirm_quit: bool,
     /// Modals waiting behind the active one so concurrent prompts never clobber each other.
     sheet_queue: VecDeque<Sheet>,
     password: TextEdit,
@@ -485,8 +512,9 @@ struct Tab {
     site_index: usize,
     site: Site,
     remote: Option<Arc<Remote>>,
-    /// An SFTP listing is in flight.
+    /// A connection or listing is in flight.
     busy: bool,
+    listing_request: Option<(u64, String)>,
     remote_dir: String,
     remote_path_input: TextEdit,
     remote_filter: TextEdit,
@@ -512,6 +540,7 @@ impl Tab {
             site,
             remote: None,
             busy: true,
+            listing_request: None,
             remote_dir: String::new(),
             remote_path_input: TextEdit::default(),
             remote_filter: TextEdit::default(),
@@ -539,6 +568,14 @@ impl Tab {
         self.local_path_input.focused = false;
         self.remote_filter.focused = false;
         self.local_filter.focused = false;
+    }
+
+    fn remote_folder_ready(&self) -> bool {
+        !self.remote_dir.is_empty()
+            && self
+                .listing_request
+                .as_ref()
+                .is_none_or(|(_, path)| path == &self.remote_dir)
     }
 
     fn visible_indices(&self, side: Side) -> Vec<usize> {
@@ -662,10 +699,11 @@ fn destination(job: &Job) -> String {
 fn ready(rows: &[(u64, Status, &str)], limit: usize) -> Vec<u64> {
     let mut taken: Vec<&str> = rows
         .iter()
-        .filter(|row| row.1 == Status::Active)
+        .filter(|row| matches!(row.1, Status::Active | Status::Conflict))
         .map(|row| row.2)
         .collect();
-    let mut room = limit.saturating_sub(taken.len());
+    let active = rows.iter().filter(|row| row.1 == Status::Active).count();
+    let mut room = limit.saturating_sub(active);
     let mut picked = Vec::new();
     for (id, status, target) in rows {
         if room == 0 {
@@ -709,6 +747,7 @@ fn init() -> State {
         active_tab: None,
         focus: Side::Remote,
         sheet: initial_sheet,
+        confirm_quit: false,
         sheet_queue: VecDeque::new(),
         password: TextEdit::default(),
         input: TextEdit::default(),
@@ -837,8 +876,12 @@ fn entries(rows: &[(&str, bool, u64)]) -> Vec<Entry> {
 }
 
 fn poll(s: &mut State, _clock: f64, tx: &mut Tx) -> bool {
-    let changed = s.pump() | s.sync_preview();
+    let mut changed = s.pump() | s.sync_preview();
     s.walks.retain(|flag| Arc::strong_count(flag) > 1);
+    if s.confirm_quit && !s.has_unfinished_transfers() {
+        s.confirm_quit = false;
+        changed = true;
+    }
     // Background work reports on the channel; keep a wake due while any is in flight.
     if s.needs_poll() {
         tx.wake_after(Duration::from_millis(150));
@@ -900,6 +943,7 @@ impl State {
         }
         self.preview = Preview::default();
         self.persist_sessions();
+        self.drive();
     }
 
     fn close_tab_by_conn(&mut self, conn: u64) {
@@ -962,6 +1006,23 @@ impl State {
         } else if let Some(index) = self.active_tab {
             self.close_tab(index);
         }
+    }
+
+    fn discovering_transfers(&self) -> bool {
+        self.walks
+            .iter()
+            .any(|flag| Arc::strong_count(flag) > 1 && !flag.load(Ordering::Relaxed))
+    }
+
+    fn has_unfinished_transfers(&self) -> bool {
+        self.discovering_transfers() || self.queue.iter().any(|row| !row.status.finished())
+    }
+
+    fn request_quit(&mut self) -> bool {
+        // Completion may have arrived since the last UI poll.
+        self.pump();
+        self.confirm_quit = self.prefs.confirm_exit && self.has_unfinished_transfers();
+        self.confirm_quit
     }
 
     fn needs_poll(&self) -> bool {
@@ -1102,8 +1163,6 @@ impl State {
                         } else {
                             tab.site.remote_dir.clone()
                         };
-                        tab.remote_dir = dir.clone();
-                        tab.remote_path_input.replace_text(dir.clone());
                         Some((dir, tab.site.follow_symlinks))
                     }
                     None => None,
@@ -1114,7 +1173,7 @@ impl State {
                     self.save_pending_password(conn);
                     self.list_remote(conn, remote, dir, follow);
                     self.restore_pending_for(conn);
-                    self.persist_sessions();
+                    self.drive();
                 }
             }
             Event::ConnectFailed { conn, err } => {
@@ -1194,44 +1253,70 @@ impl State {
                     shell: from_shell,
                 });
             }
-            Event::Listed { conn, path, result } => {
-                let mut status = None;
+            Event::Listed {
+                conn,
+                request,
+                path,
+                result,
+            } => {
                 let (show_hidden, column, asc) =
                     (self.show_hidden, self.sort.column(), self.sort_asc);
-                if let Some(tab) = self.tab_by_conn_mut(conn) {
-                    tab.busy = false;
-                    if tab.remote_dir == path {
-                        match result {
-                            Ok(mut entries) => {
-                                if !show_hidden {
-                                    entries.retain(|entry| !entry.name.starts_with('.'));
-                                }
-                                sort_entries(&mut entries, column, asc);
-                                tab.remote_entries = entries;
-                                tab.remote_marked.retain(|name| {
-                                    tab.remote_entries.iter().any(|entry| &entry.name == name)
-                                });
-                                tab.remote_sel = if tab.remote_entries.is_empty() {
-                                    None
-                                } else {
-                                    Some(
-                                        tab.remote_sel
-                                            .unwrap_or(0)
-                                            .min(tab.remote_entries.len() - 1),
-                                    )
-                                };
-                                status = Some(tab.remote_dir.clone());
-                            }
-                            Err(err) => status = Some(format!("Listing {path} failed: {err}")),
-                        }
-                    }
+                let Some(tab) = self.tab_by_conn_mut(conn) else {
+                    return;
+                };
+                if tab.listing_request.as_ref().map(|(id, _)| *id) != Some(request) {
+                    return;
                 }
-                if let Some(status) = status {
-                    self.status = status;
+                tab.listing_request = None;
+                tab.busy = false;
+                match result {
+                    Ok(mut entries) => {
+                        if !show_hidden {
+                            entries.retain(|entry| !entry.name.starts_with('.'));
+                        }
+                        sort_entries(&mut entries, column, asc);
+                        if tab.remote_dir != path {
+                            tab.remote_dir = path.clone();
+                            tab.remote_path_input.replace_text(path.clone());
+                            tab.remote_path_input.focused = false;
+                            tab.remote_filter.clear();
+                            tab.remote_marked.clear();
+                            tab.remote_sel = (!entries.is_empty()).then_some(0);
+                        } else {
+                            tab.remote_sel = selection_after_listing(
+                                &tab.remote_entries,
+                                tab.remote_sel,
+                                &entries,
+                            );
+                        }
+                        tab.remote_marked
+                            .retain(|name| entries.iter().any(|entry| &entry.name == name));
+                        tab.remote_entries = entries;
+                        self.status = path;
+                        self.persist_sessions();
+                    }
+                    Err(err) => self.status = format!("Listing {path} failed: {err}"),
                 }
             }
             Event::OpDone { conn, verb, result } => {
                 self.in_flight_ops = self.in_flight_ops.saturating_sub(1);
+                if verb == "Save" && self.editor.conn == conn && self.editor.saving {
+                    self.editor.saving = false;
+                    if matches!(self.sheet, Some(Sheet::Editor)) {
+                        match &result {
+                            Ok(()) => {
+                                self.sheet = None;
+                                if self.preview.side == Some(Side::Remote)
+                                    && self.preview.path == self.editor.path
+                                {
+                                    self.preview.path.clear();
+                                }
+                                self.advance_sheet();
+                            }
+                            Err(err) => self.editor.error = format!("Save failed: {err}"),
+                        }
+                    }
+                }
                 if self.tab_by_conn(conn).is_some() {
                     match result {
                         Ok(()) => {
@@ -1246,6 +1331,7 @@ impl State {
             }
             Event::RemoteText {
                 conn,
+                editor_request,
                 path,
                 text,
                 binary,
@@ -1258,10 +1344,14 @@ impl State {
                     && self.editor.side == Some(Side::Remote)
                     && self.editor.conn == conn
                     && self.editor.path == path
+                    && editor_request.is_some()
+                    && self.editor.request == editor_request
                 {
                     self.editor.loading = false;
+                    self.editor.request = None;
                     match &result {
                         Ok(()) => {
+                            self.editor.loaded = true;
                             self.editor.binary = binary;
                             self.editor.truncated = truncated;
                             self.editor.original = text.clone();
@@ -1271,7 +1361,8 @@ impl State {
                         Err(err) => self.editor.error = err.clone(),
                     }
                 }
-                if self.tab().is_some_and(|t| t.conn == conn)
+                if editor_request.is_none()
+                    && self.tab().is_some_and(|t| t.conn == conn)
                     && self.preview.side == Some(Side::Remote)
                     && self.preview.path == path
                 {
@@ -1329,6 +1420,7 @@ impl State {
                         } else {
                             self.status = "A destination already exists".into();
                             self.open_sheet(Sheet::Conflict { id });
+                            self.drive();
                         }
                     }
                     None => {}
@@ -1410,7 +1502,7 @@ impl State {
     fn persist_queue(&mut self) {
         let mut rows = self.pending.clone();
         for transfer in &self.queue {
-            if transfer.status.finished() {
+            if transfer.status.finished() || transfer.cancel.load(Ordering::Relaxed) {
                 continue;
             }
             rows.push(PendingJob {
@@ -1482,7 +1574,6 @@ impl State {
         }
         if restored > 0 {
             self.status = format!("{restored} transfer(s) restored");
-            self.drive();
             self.persist_queue();
         }
     }
@@ -1504,11 +1595,36 @@ impl State {
         if self.paused {
             return;
         }
+        for transfer in self
+            .queue
+            .iter_mut()
+            .filter(|row| row.status == Status::Queued)
+        {
+            let job = &mut transfer.job;
+            if self
+                .tabs
+                .iter()
+                .any(|tab| tab.conn == job.conn && tab.remote.is_some())
+            {
+                continue;
+            }
+            if let Some((conn, remote)) = self.tabs.iter().find_map(|tab| {
+                let remote = tab.remote.as_ref()?;
+                (tab.site.name == job.site_name
+                    && tab.site.host == job.host
+                    && tab.site.user == job.user
+                    && job.remote.same_route(remote))
+                .then_some((tab.conn, remote))
+            }) {
+                job.conn = conn;
+                job.remote = remote.clone();
+            }
+        }
         let rows: Vec<(u64, Status, String)> = self
             .queue
             .iter()
             .filter(|transfer| {
-                transfer.status == Status::Active
+                matches!(transfer.status, Status::Active | Status::Conflict)
                     || self
                         .tabs
                         .iter()
@@ -1630,15 +1746,13 @@ impl State {
         }
     }
 
-    fn cancel(&mut self, id: u64) {
+    fn mark_cancelled(&mut self, id: u64) {
         let mut discard = None;
-        if let Some(transfer) = self.transfer_mut(id) {
+        if let Some(transfer) = self.transfer_mut(id).filter(|row| !row.status.finished()) {
             transfer.cancel.store(true, Ordering::Relaxed);
             if matches!(transfer.status, Status::Queued | Status::Conflict) {
-                if transfer.status == Status::Conflict {
-                    transfer.conflict = None;
-                    discard = Some(transfer.job.clone());
-                }
+                transfer.conflict = None;
+                discard = Some(transfer.job.clone());
                 transfer.status = Status::Skipped;
                 transfer.error = None;
             }
@@ -1648,13 +1762,20 @@ impl State {
         }
         if matches!(self.sheet, Some(Sheet::Conflict { id: sheet_id }) if sheet_id == id) {
             self.sheet = None;
-            self.advance_sheet();
         }
+    }
+
+    fn cancel(&mut self, id: u64) {
+        self.mark_cancelled(id);
+        self.advance_sheet();
         self.drive();
         self.persist_queue();
     }
 
     fn cancel_all(&mut self) {
+        for walk in &self.walks {
+            walk.store(true, Ordering::Relaxed);
+        }
         let ids: Vec<u64> = self
             .queue
             .iter()
@@ -1662,8 +1783,10 @@ impl State {
             .map(|transfer| transfer.id)
             .collect();
         for id in ids {
-            self.cancel(id);
+            self.mark_cancelled(id);
         }
+        self.advance_sheet();
+        self.persist_queue();
     }
 
     fn clear_finished(&mut self) {
@@ -1673,13 +1796,15 @@ impl State {
 
     /// Answer a destination conflict: skip this file, replace it, or write a copy beside it.
     fn resolve(&mut self, id: u64, choice: Choice) {
-        self.sheet = None;
         let Some(index) = self.queue.iter().position(|transfer| transfer.id == id) else {
             return;
         };
         let Some(conflict) = self.queue[index].conflict.take() else {
             return;
         };
+        if matches!(self.sheet, Some(Sheet::Conflict { id: sheet_id }) if sheet_id == id) {
+            self.sheet = None;
+        }
         let discard = match choice {
             Choice::Skip => {
                 let transfer = &mut self.queue[index];
@@ -1829,6 +1954,7 @@ impl State {
                 form.loading = false;
                 match read_preview_limited(std::path::Path::new(&path), EDIT_LIMIT) {
                     Ok((text, binary, truncated)) => {
+                        form.loaded = true;
                         form.binary = binary;
                         form.truncated = truncated;
                         form.original = text.clone();
@@ -1840,10 +1966,13 @@ impl State {
             }
             Side::Remote => match remote {
                 Some(remote) => {
+                    self.ids += 1;
+                    form.request = Some(self.ids);
                     remote::spawn_preview_text(
                         self.rt.handle(),
                         self.tx.clone(),
                         conn,
+                        form.request,
                         remote,
                         path,
                         EDIT_LIMIT,
@@ -1863,7 +1992,7 @@ impl State {
         if !matches!(self.sheet, Some(Sheet::Editor)) {
             return;
         }
-        if self.editor.loading || self.editor.binary || self.editor.truncated {
+        if !self.editor.can_save() {
             return;
         }
         let Some(side) = self.editor.side else {
@@ -1896,14 +2025,11 @@ impl State {
                     self.editor.error = "Connection is no longer active".into();
                     return;
                 };
-                self.editor.original = text.clone();
+                self.editor.saving = true;
                 self.editor.confirm_discard = false;
-                self.sheet = None;
+                self.editor.error.clear();
                 self.status = format!("Saving {}…", remote::base_name(&path));
                 self.in_flight_ops += 1;
-                if self.preview.side == Some(Side::Remote) && self.preview.path == path {
-                    self.preview.path.clear();
-                }
                 remote::spawn_op(
                     self.rt.handle(),
                     self.tx.clone(),
@@ -1911,12 +2037,14 @@ impl State {
                     remote,
                     Op::Write(path, text.into_bytes()),
                 );
-                self.advance_sheet();
             }
         }
     }
 
     fn close_editor(&mut self, force: bool) {
+        if self.editor.saving {
+            return;
+        }
         if !force && self.editor.is_dirty() && !self.editor.confirm_discard {
             self.editor.confirm_discard = true;
             self.editor.error = "Unsaved changes — click Discard to close without saving.".into();
@@ -2449,6 +2577,9 @@ impl State {
     }
 
     fn prompt_new_folder(&mut self, side: Side) {
+        if side == Side::Remote && !self.remote_folder_ready() {
+            return;
+        }
         self.input.clear();
         self.input.focused = true;
         let hint = match self.tab() {
@@ -2467,6 +2598,9 @@ impl State {
     }
 
     fn prompt_rename(&mut self, side: Side) {
+        if side == Side::Remote && !self.remote_folder_ready() {
+            return;
+        }
         let Some(name) = self.selected_name(side) else {
             return;
         };
@@ -2481,6 +2615,9 @@ impl State {
     }
 
     fn confirm_delete(&mut self, side: Side) {
+        if side == Side::Remote && !self.remote_folder_ready() {
+            return;
+        }
         let names = self.targets(side);
         if names.is_empty() {
             return;
@@ -2513,6 +2650,12 @@ impl State {
             || value.contains('/')
             || value.contains('\\')
             || value.contains('\0')
+            || (cfg!(windows)
+                && value.contains(':')
+                && matches!(
+                    action,
+                    Action::NewFolder(Side::Local) | Action::Rename(Side::Local, _)
+                ))
         {
             Some("Enter a single file or folder name without path separators")
         } else {
@@ -2777,7 +2920,7 @@ impl State {
                 let Some(dir) = self.tab().map(|tab| tab.local_dir.clone()) else {
                     return;
                 };
-                match std::fs::rename(dir.join(old), dir.join(new)) {
+                match crate::local::rename_no_replace(&dir.join(old), &dir.join(new)) {
                     Ok(()) => {
                         self.status = format!("Renamed to {new}");
                         self.refresh_local();
@@ -2840,10 +2983,17 @@ impl State {
 
     fn selected(&self, side: Side) -> Option<usize> {
         let tab = self.tab()?;
-        match side {
-            Side::Local => tab.local_sel,
-            Side::Remote => tab.remote_sel,
-        }
+        let (index, entries, filter) = match side {
+            Side::Local => (tab.local_sel, &tab.local_entries, &tab.local_filter),
+            Side::Remote => (tab.remote_sel, &tab.remote_entries, &tab.remote_filter),
+        };
+        let index = index?;
+        let entry = entries.get(index)?;
+        entry
+            .name
+            .to_lowercase()
+            .contains(&filter.text.trim().to_lowercase())
+            .then_some(index)
     }
 
     /// Walk the focused pane's selection by `delta` visible rows.
@@ -2856,7 +3006,12 @@ impl State {
         let pos = self
             .selected(side)
             .and_then(|idx| visible.iter().position(|&v| v == idx))
-            .unwrap_or(0) as isize;
+            .map(|pos| pos as isize)
+            .unwrap_or(if delta > 0 {
+                -1
+            } else {
+                visible.len() as isize
+            });
         let next_pos = (pos + delta).clamp(0, visible.len() as isize - 1) as usize;
         self.select(side, visible[next_pos]);
     }
@@ -2951,23 +3106,28 @@ impl State {
         };
         sort_entries(&mut entries, column, asc);
         if let Some(tab) = self.tab_mut() {
+            tab.local_sel = selection_after_listing(&tab.local_entries, tab.local_sel, &entries);
             tab.local_entries = entries;
             tab.local_marked
                 .retain(|name| tab.local_entries.iter().any(|entry| &entry.name == name));
-            tab.local_sel = if tab.local_entries.is_empty() {
-                None
-            } else {
-                Some(tab.local_sel.unwrap_or(0).min(tab.local_entries.len() - 1))
-            };
         }
     }
 
     /// Order both listings the way the view options say.
     fn resort(&mut self) {
         let (column, asc) = (self.sort.column(), self.sort_asc);
-        if let Some(tab) = self.tab_mut() {
-            sort_entries(&mut tab.local_entries, column, asc);
-            sort_entries(&mut tab.remote_entries, column, asc);
+        for tab in &mut self.tabs {
+            for (entries, selection) in [
+                (&mut tab.local_entries, &mut tab.local_sel),
+                (&mut tab.remote_entries, &mut tab.remote_sel),
+            ] {
+                let name = selection
+                    .and_then(|i| entries.get(i))
+                    .map(|entry| entry.name.clone());
+                sort_entries(entries, column, asc);
+                *selection =
+                    name.and_then(|name| entries.iter().position(|entry| entry.name == name));
+            }
         }
     }
 
@@ -2981,8 +3141,15 @@ impl State {
         self.resort();
     }
 
+    fn remote_folder_ready(&self) -> bool {
+        self.tab().is_some_and(Tab::remote_folder_ready)
+    }
+
     /// Compare the two open folders and show where they differ.
     fn open_compare(&mut self) {
+        if !self.remote_folder_ready() {
+            return;
+        }
         let Some(tab) = self.tab() else {
             return;
         };
@@ -3107,6 +3274,7 @@ impl State {
                             self.rt.handle(),
                             self.tx.clone(),
                             conn,
+                            None,
                             remote,
                             path,
                             PREVIEW_LIMIT,
@@ -3186,7 +3354,7 @@ impl State {
 
     fn reload_remote_for(&mut self, conn: u64) {
         let listing = match self.tab_by_conn(conn) {
-            Some(tab) => tab.remote.as_ref().map(|remote| {
+            Some(tab) if tab.remote_folder_ready() => tab.remote.as_ref().map(|remote| {
                 (
                     tab.conn,
                     remote.clone(),
@@ -3194,7 +3362,7 @@ impl State {
                     tab.site.follow_symlinks,
                 )
             }),
-            None => None,
+            _ => None,
         };
         if let Some((conn, remote, dir, follow)) = listing {
             self.list_remote(conn, remote, dir, follow);
@@ -3202,26 +3370,15 @@ impl State {
     }
 
     fn navigate_remote(&mut self, dir: String) {
-        let listing = match self.tab_mut() {
-            Some(tab) => {
-                tab.remote_dir = dir.clone();
-                tab.remote_path_input.replace_text(dir.clone());
-                tab.remote_path_input.focused = false;
-                tab.remote_filter.clear();
-                tab.remote_sel = None;
-                tab.remote_marked.clear();
-                match &tab.remote {
-                    Some(remote) => Some((remote.clone(), tab.site.follow_symlinks)),
-                    None => None,
-                }
-            }
-            None => None,
+        let Some(tab) = self.tab_mut() else { return };
+        let Some(remote) = tab.remote.clone() else {
+            return;
         };
-        if let Some((remote, follow)) = listing {
-            let conn = self.tab().map(|t| t.conn).unwrap_or_default();
-            self.list_remote(conn, remote, dir, follow);
-            self.persist_sessions();
-        }
+        tab.remote_path_input.replace_text(tab.remote_dir.clone());
+        tab.remote_path_input.focused = false;
+        let (conn, follow) = (tab.conn, tab.site.follow_symlinks);
+        self.status = format!("Listing {dir}…");
+        self.list_remote(conn, remote, dir, follow);
     }
 
     fn up(&mut self, side: Side) {
@@ -3244,10 +3401,21 @@ impl State {
     }
 
     fn list_remote(&mut self, conn: u64, remote: Arc<Remote>, dir: String, follow: bool) {
+        self.ids += 1;
+        let request = self.ids;
         if let Some(tab) = self.tab_by_conn_mut(conn) {
             tab.busy = true;
+            tab.listing_request = Some((request, dir.clone()));
         }
-        remote::spawn_list(self.rt.handle(), self.tx.clone(), conn, remote, dir, follow);
+        remote::spawn_list(
+            self.rt.handle(),
+            self.tx.clone(),
+            conn,
+            request,
+            remote,
+            dir,
+            follow,
+        );
     }
 
     fn download(&mut self) {
@@ -3285,8 +3453,6 @@ impl State {
         self.clear_marks(Side::Remote);
         let cancelled = Arc::new(AtomicBool::new(false));
         self.walks.push(cancelled.clone());
-        // shortcut: the walk's own cancel flag is per batch and unused; the queue cancels
-        // each file instead, which is where the time goes.
         remote::spawn_download(
             self.rt.handle(),
             self.tx.clone(),
@@ -3312,7 +3478,7 @@ impl State {
 
     /// Queue these local entries (folders included) for upload into the open remote folder.
     fn upload_names(&mut self, names: &[String]) {
-        if names.is_empty() {
+        if names.is_empty() || !self.remote_folder_ready() {
             return;
         }
         let request = self.tab().and_then(|tab| {
@@ -3356,6 +3522,15 @@ impl State {
     }
 }
 
+fn selection_after_listing(old: &[Entry], selected: Option<usize>, new: &[Entry]) -> Option<usize> {
+    match selected.and_then(|index| old.get(index)) {
+        Some(entry) => new
+            .iter()
+            .position(|new_entry| new_entry.name == entry.name),
+        None => (!new.is_empty()).then_some(0),
+    }
+}
+
 fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let theme = tok::theme(true);
     let mut content = rune::col()
@@ -3387,7 +3562,7 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(theme.bg)
         .child(content.child(footer(s, &theme)));
-    if s.sheet.is_some() {
+    if s.confirm_quit || s.sheet.is_some() {
         root = root.child(sheet_overlay(s, &theme));
     }
     root
@@ -3396,6 +3571,13 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
 /// Keys the panes take while no modal is open: Return opens the focused row, Backspace goes
 /// up a folder, Up and Down walk the focused pane, Escape closes the connection.
 fn keys(s: &mut State, key: &KeyEvent, _tx: &mut Tx) -> bool {
+    if s.confirm_quit {
+        if matches!(key.key, Key::Escape) {
+            s.confirm_quit = false;
+            return true;
+        }
+        return false;
+    }
     if s.sheet.is_some() {
         if matches!(key.key, Key::Escape) {
             s.dismiss_sheet();
@@ -3507,6 +3689,15 @@ fn button(
     theme: &tok::Theme,
     on: impl Fn(&mut State) + 'static,
 ) -> El {
+    button_tx(key, label, theme, move |s, _| on(s))
+}
+
+fn button_tx(
+    key: impl Into<String>,
+    label: &str,
+    theme: &tok::Theme,
+    on: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
     rune::row()
         .key(key)
         .h(26.0)
@@ -3516,7 +3707,7 @@ fn button(
         .fill(theme.card)
         .border(1.0, theme.card_border)
         .hover_fill(theme.hover)
-        .on_press(on)
+        .on_press_tx(on)
         .child(rune::text(label).color(theme.text))
 }
 

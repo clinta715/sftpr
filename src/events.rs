@@ -33,6 +33,7 @@ pub enum Event {
     },
     Listed {
         conn: u64,
+        request: u64,
         path: String,
         result: Result<Vec<crate::remote::Entry>, String>,
     },
@@ -50,6 +51,7 @@ pub enum Event {
     },
     RemoteText {
         conn: u64,
+        editor_request: Option<u64>,
         path: String,
         text: String,
         binary: bool,

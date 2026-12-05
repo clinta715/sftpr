@@ -109,6 +109,13 @@ pub struct Remote {
     pub sftp: Arc<SftpSession>,
     session: SshConnection,
     port: u16,
+    jump: Option<(String, u16, String)>,
+}
+
+impl Remote {
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.port == other.port && self.jump == other.jump
+    }
 }
 
 #[cfg(test)]
@@ -525,6 +532,10 @@ async fn connect(
             sftp: Arc::new(sftp),
             session,
             port: site.port,
+            jump: site
+                .jump
+                .as_ref()
+                .map(|jump| (jump.host.clone(), jump.port, jump.user.clone())),
         }),
         home,
     ))
@@ -534,6 +545,7 @@ pub fn spawn_list(
     rt: &RtHandle,
     tx: Sender<Event>,
     conn: u64,
+    request: u64,
     remote: Arc<Remote>,
     path: String,
     follow_symlinks: bool,
@@ -542,6 +554,7 @@ pub fn spawn_list(
         let result = list_remote(&remote.sftp, &path, follow_symlinks).await;
         let _ = tx.send(Event::Listed {
             conn,
+            request,
             path,
             result: result.map_err(|e| e.to_string()),
         });
@@ -630,6 +643,7 @@ pub fn spawn_preview_text(
     rt: &RtHandle,
     tx: Sender<Event>,
     conn: u64,
+    editor_request: Option<u64>,
     remote: Arc<Remote>,
     path: String,
     max_bytes: usize,
@@ -640,6 +654,7 @@ pub fn spawn_preview_text(
             Err(e) => {
                 let _ = tx.send(Event::RemoteText {
                     conn,
+                    editor_request,
                     path,
                     text: String::new(),
                     truncated: false,
@@ -667,6 +682,7 @@ pub fn spawn_preview_text(
                 Err(e) => {
                     let _ = tx.send(Event::RemoteText {
                         conn,
+                        editor_request,
                         path,
                         text: String::new(),
                         truncated: false,
@@ -679,6 +695,7 @@ pub fn spawn_preview_text(
         }
         let _ = tx.send(Event::RemoteText {
             conn,
+            editor_request,
             path,
             binary: data.contains(&0) || std::str::from_utf8(&data).is_err(),
             text: String::from_utf8_lossy(&data).into_owned(),
@@ -1517,6 +1534,7 @@ mod tests {
                 &RtHandle::current(),
                 tx.clone(),
                 1,
+                None,
                 remote.clone(),
                 "/editable.txt".into(),
                 1024,

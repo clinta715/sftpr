@@ -14,12 +14,13 @@ Feature-by-feature status against the Python `sftpplus` client.
 | Dual-pane local/remote browser | Yes, a fixed 50/50 split with an optional text preview panel underneath |
 | Upload/download files and folders | Yes, per-file jobs, directory recursion. Double-press transfers; Ctrl/Cmd-click, Shift-click or Shift+↑/↓ marks rows, so Upload, Download and Delete act on the whole marked set as one batch |
 | Progress, speed, ETA | Per-file progress and speed, with a concurrency limit of 1–8. No ETA |
-| Queue pause/stop/cancel/retry | Pause, cancel, cancel all, manual retry and automatic retry of transient failures (up to twice). No priority moves |
-| Persistent transfer queue | `queue.json`, written whenever the queue changes and restored with site connections. Unfinished jobs are saved with their checkpoint IDs |
+| Queue pause/stop/cancel/retry | Pause, cancel, cancel all (including folder discovery), manual retry and up to two automatic retries for transient failures |
+| Persistent transfer queue | `queue.json`, written whenever the queue changes and restored with site connections. Unfinished jobs are saved with their checkpoint IDs and can resume after reconnecting |
+| Quit confirmation | Warns about unfinished transfers and folder discovery. Completed rows and idle tabs allow immediate exit |
 | Transfer history + export | `history.json`, CSV/JSON export; cancelled transfers are recorded as `cancelled` rather than `failed` |
 | Persistent preferences | `config.json` |
 | File preview | Text preview panel for local and remote files (first 64 KiB). Text only |
-| View/Edit text file | Editor sheet for local and remote files; read-only for binary or truncated files (512 KiB limit); closing with unsaved edits asks before discarding |
+| View/Edit text file | Editor sheet for local and remote files; read-only for binary or truncated files (512 KiB limit); closing with unsaved edits asks before discarding; a failed remote save keeps the draft open |
 | Bookmarks per host | Add local/remote, jump, remove, imported from Python |
 | Keyboard shortcuts + F1 help | Yes; while the shell is in front it takes every keystroke |
 | Keyboard-interactive (PAM) logins | Password fallback |
@@ -106,6 +107,10 @@ window does not have yet:
     engine's cleanup is disabled.
   - `restores_a_checkpointed_download_on_app_restart`: a download saved with
     its checkpoint by one run finishes from the confirmed prefix in the next.
+  - `queued_jobs_reconnect_and_completed_rows_do_not_block_quit`: a queued
+    job finishes after its site reconnects, then permits exit.
+  - `cancel_all_stops_discovery_and_never_dispatches_queued_rows`: cancellation
+    ignores a late scan result and leaves no eligible jobs to start.
   - `upload_walk_stops_at_symlink_cycle`: a local symlink loop terminates.
   - `prompt_pauses_connect_timeout` / `timeout_fires_without_prompt`: the
     connect deadline is suspended only while a host-key prompt is open.

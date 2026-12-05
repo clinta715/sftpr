@@ -2,6 +2,17 @@
 
 A Rust rewrite of the `sftpplus` PySide6 SFTP client, built with [Rune](https://github.com/anomalyco/rune).
 
+## What's new in 0.3.1
+
+- **Transfer queue.** Completed files and idle tabs leave the quit warning off.
+  Queued jobs resume when their site reconnects. **Cancel all** stops folder
+  discovery and queued work, and a file conflict leaves room for unrelated transfers.
+- **File browser.** Remote navigation updates the path and listing together.
+  Selection follows the filename through sorting and refresh, and local rename
+  refuses an existing destination.
+- **Text editor.** Save requires a successful load. If a remote save fails,
+  the editor keeps the draft open for retry.
+
 ## What's new in 0.3.0
 
 - **Rune window.** The interface is one native window: the saved-site list,
@@ -66,15 +77,23 @@ and a folder or a file to upload or download it; folders are walked and queued f
 file. Cmd/Ctrl-press marks rows for a batch and Shift-press marks a range, so Upload,
 Download and Delete act on the marked rows when there are any and on the selection
 otherwise; the pane shows the count. **New folder**, **Rename**, **Edit** and **Delete**
-work on either pane.
+work on either pane. Local **Rename** requires an unused destination name.
+If a remote folder fails to load, the browser keeps the previous folder open.
 
-The panel under the panes lists the queue with per-file progress and **Pause**/**Resume**,
-**Cancel**, **Cancel all** and **Clear finished**. Two transfers never write one file at
-once, and a file that already exists asks to **Replace** it, **Keep both**, or **Skip**;
-each choice can also apply to the rest of the batch. Every finished transfer is written to
-the transfer history. The queue is saved as it changes: unfinished transfers come back
-after a restart, listed as waiting for their site, and resume from their checkpoints once
-that site connects (**Remove** drops one).
+The panel under the panes shows per-file progress and offers **Pause**/**Resume**,
+**Cancel**, **Cancel all** and **Clear finished**. **Cancel all** also stops in-progress
+folder discovery. If a destination exists, choose **Replace**, **Keep both**, or
+**Skip** for the file or the rest of the batch. Unrelated transfers can continue
+while you decide.
+
+Unfinished jobs are saved as the queue changes. They can resume from confirmed
+checkpoints when their site reconnects, including after an application restart.
+Saved jobs waiting for a site have a **Remove** action.
+
+With quit confirmation enabled, the warning appears while transfers are
+unfinished or a folder scan is still finding files. Completed rows and idle
+connection tabs allow immediate exit. If you quit during a scan, queue that
+folder again to pick up files that had not been added to the queue.
 
 The header toggles hidden files, cycles the sort order (name, size, date; ascending or
 descending) and switches the text preview under the panes. **Compare** lines up the two
@@ -185,7 +204,8 @@ to the target directly.
   over if those checks fail. Checkpoints are saved after each 4 MiB of
   confirmed data and at the end of the file.
 - Deletes always ask for confirmation. The editor refuses to save files that
-  were cut off by the 512 KiB load limit or detected as binary.
+  could not be loaded, were cut off by the 512 KiB load limit, or were detected
+  as binary. A failed remote save leaves the draft open for retry.
 - The persisted queue stores paths and transfer metadata. Saved credentials live in the site configuration.
 
 ## How it is put together
@@ -251,7 +271,7 @@ no partial file behind; and a checkpointed download that a new run resumes.
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy with `-D warnings`, the full
 test suite, and a release build on Ubuntu, plus `cargo check --release` on
-macOS and Windows.
+macOS and Windows. CI also builds and uploads the Windows release executable.
 
 ## Known differences from the Python client
 

@@ -25,8 +25,11 @@ fn queue_path() -> std::path::PathBuf {
 
 pub fn save_queue(jobs: &[PendingJob]) -> Result<()> {
     if jobs.is_empty() {
-        let _ = fs::remove_file(queue_path());
-        return Ok(());
+        return match fs::remove_file(queue_path()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        };
     }
     write_private(
         &queue_path(),

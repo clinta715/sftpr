@@ -1,7 +1,8 @@
 sftpr for Windows (x86_64)
-Version: 0.3.0
+Version: 0.3.1
 
-Run sftpr-windows-x86_64.exe. No installer or extra DLLs are required.
+Extract the sftpr-windows-x86_64 GitHub Actions artifact and run sftpr.exe.
+A locally packaged copy may be named sftpr-windows-x86_64.exe.
 
 Config, saved sites, keys, logs and history live in:
   %APPDATA%\sftpr\
@@ -9,5 +10,5 @@ Config, saved sites, keys, logs and history live in:
 The executable is built with the Windows GUI subsystem, so no console window
 opens. Diagnostics go to %APPDATA%\sftpr\logs\sftpr.log.
 
-Note: this build was cross-compiled on Linux with cargo-xwin (MSVC toolchain).
-It has not been run on a physical Windows machine in this environment.
+GitHub Actions builds the artifact on Windows. Local packages can also be
+cross-compiled on Linux with cargo-xwin (MSVC toolchain).

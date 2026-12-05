@@ -4369,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "sftpr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -4384,10 +4384,12 @@ dependencies = [
  "rune",
  "russh",
  "russh-sftp",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
